@@ -6,9 +6,11 @@ Tiny macOS clipboard history. Lives in the menu bar, opens with **⇧⌘V**.
 | --- | --- |
 | `1`–`9` | paste that item |
 | `↑` `↓` | move selection (wraps across pages) |
-| `←` `→` / scroll | previous / next page |
+| `←` `→` / scroll | previous / next page (stops at first / last page) |
+| `⇧→` / `⇧←` | switch to the pinned column / back to the history |
 | `⏎` | paste selected |
-| `⌫` | remove selected from history |
+| `p` | pin selected / unpin (in the pinned column) |
+| `⌫` | remove selected from history (pinned items are protected) |
 | `esc` / click outside | close |
 
 Menu bar icon → Launch at Login, Keep History After Restart, History Size (50/100/200/500), Clear History, Quit.
@@ -44,3 +46,5 @@ the Accessibility list after each reinstall. To remove the certificate later, de
 - Non-activating panel: focus never leaves the app you're typing in.
 - Text only. Skips items > 256 KB and anything marked concealed/transient by password managers.
 - History: `~/Library/Application Support/untitled_copy_paste_tool/history.json` (debounced writes).
+- Pinned: `pinned.json` next to it, always saved; not trimmed by History Size or Clear History.
+  The pinned column (≈ 1/φ of the main width) only appears while something is pinned.

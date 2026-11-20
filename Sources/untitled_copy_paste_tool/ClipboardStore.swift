@@ -13,6 +13,8 @@ struct ClipItem: Codable, Equatable {
 @MainActor
 final class ClipboardStore: NSObject {
     private(set) var items: [ClipItem] = []
+    /// Pinned items: kept out of the history, never trimmed, cleared or deleted.
+    private(set) var pinned: [ClipItem] = []
 
     var maxItems: Int {
         didSet { trim(); scheduleSave() }
@@ -51,6 +53,7 @@ final class ClipboardStore: NSObject {
         self.lastChangeCount = pasteboard.changeCount
         super.init()
         if persist { load() }
+        loadPinned()
     }
 
     func start() {
@@ -74,7 +77,10 @@ final class ClipboardStore: NSObject {
         insert(text)
     }
 
+    private func isPinned(_ text: String) -> Bool { pinned.contains { $0.text == text } }
+
     private func insert(_ text: String) {
+        if isPinned(text) { return } // already kept in the pinned column
         if let i = items.firstIndex(where: { $0.text == text }) { items.remove(at: i) }
         items.insert(ClipItem(text: text, date: Date()), at: 0)
         trim()
@@ -93,6 +99,25 @@ final class ClipboardStore: NSObject {
         guard items.indices.contains(index) else { return }
         items.remove(at: index)
         scheduleSave()
+    }
+
+    /// Moves a history item to the top of the pinned column.
+    func pin(at index: Int) {
+        guard items.indices.contains(index) else { return }
+        pinned.insert(items.remove(at: index), at: 0)
+        scheduleSave()
+        savePinned()
+    }
+
+    /// Moves a pinned item back to the top of the history.
+    func unpin(at index: Int) {
+        guard pinned.indices.contains(index) else { return }
+        var item = pinned.remove(at: index)
+        item.date = Date()
+        items.insert(item, at: 0)
+        trim()
+        scheduleSave()
+        savePinned()
     }
 
     func clear() {
@@ -134,6 +159,28 @@ final class ClipboardStore: NSObject {
               let decoded = try? JSONDecoder().decode([ClipItem].self, from: data)
         else { return }
         items = Array(decoded.prefix(maxItems))
+    }
+
+    // Pinned items are an explicit choice, so they're always kept on disk
+    // (independent of "Keep History After Restart"). Writes are rare: only on pin/unpin.
+    private static var pinnedURL: URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent("pinned.json")
+    }
+
+    private func savePinned() {
+        guard let data = try? JSONEncoder().encode(pinned) else { return }
+        let url = Self.pinnedURL
+        DispatchQueue.global(qos: .utility).async {
+            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        }
+    }
+
+    private func loadPinned() {
+        guard let data = try? Data(contentsOf: Self.pinnedURL),
+              let decoded = try? JSONDecoder().decode([ClipItem].self, from: data)
+        else { return }
+        pinned = decoded
+        items.removeAll { isPinned($0.text) }
     }
 
     private func deleteFile() {

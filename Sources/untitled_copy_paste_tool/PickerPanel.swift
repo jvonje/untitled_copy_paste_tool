@@ -21,6 +21,11 @@ final class PickerPanel: NSPanel, NSWindowDelegate {
         animationBehavior = .none
         contentView = pickerView
         delegate = self
+        // The pinned column appeared or disappeared: resize and recenter.
+        pickerView.onResize = { [weak self] in
+            guard let self else { return }
+            self.place(on: self.screen ?? NSScreen.main)
+        }
     }
 
     override var canBecomeKey: Bool { true }
@@ -29,13 +34,16 @@ final class PickerPanel: NSPanel, NSWindowDelegate {
     func show() {
         pickerView.reset()
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-        if let vf = screen?.visibleFrame {
-            let size = frame.size
-            setFrameOrigin(NSPoint(x: vf.midX - size.width / 2,
-                                   y: vf.minY + vf.height * 0.62 - size.height / 2))
-        }
+        place(on: NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)
         makeKeyAndOrderFront(nil)
+    }
+
+    private func place(on screen: NSScreen?) {
+        let size = pickerView.frame.size
+        guard let vf = screen?.visibleFrame else { setContentSize(size); return }
+        setFrame(NSRect(x: (vf.midX - size.width / 2).rounded(),
+                        y: (vf.minY + vf.height * 0.62 - size.height / 2).rounded(),
+                        width: size.width, height: size.height), display: true)
     }
 
     func hide() { orderOut(nil) }
@@ -45,17 +53,24 @@ final class PickerPanel: NSPanel, NSWindowDelegate {
 }
 
 /// Draws the whole list by hand: 9 rows per page, monochrome, thin borders.
+/// History on the left; pinned items in a narrower column on the right (only when there are any).
 final class PickerView: NSView {
     static let perPage = 9
 
+    enum Column { case history, pinned }
+
     var onPick: ((ClipItem) -> Void)?
     var onClose: (() -> Void)?
+    var onResize: (() -> Void)?
 
     private let store: ClipboardStore
-    private var page = 0
-    private var selected = 0
+    private var focus: Column = .history
+    private var page: [Column: Int] = [.history: 0, .pinned: 0]
+    private var selected: [Column: Int] = [.history: 0, .pinned: 0]
 
-    private let width: CGFloat = 560
+    private let mainW: CGFloat = 560
+    /// Pinned column ≈ main / golden ratio: clearly secondary, still wide enough to read.
+    private let pinnedW: CGFloat = 346
     private let headerH: CGFloat = 30
     private let rowH: CGFloat = 26
     private let footerH: CGFloat = 26
@@ -72,8 +87,8 @@ final class PickerView: NSView {
 
     init(store: ClipboardStore) {
         self.store = store
-        let h = headerH + rowH * CGFloat(Self.perPage) + footerH
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: h))
+        super.init(frame: .zero)
+        setFrameSize(desiredSize)
         addTrackingArea(NSTrackingArea(rect: .zero,
                                        options: [.mouseMoved, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
@@ -85,13 +100,42 @@ final class PickerView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    private var pageCount: Int { max(1, (store.items.count + Self.perPage - 1) / Self.perPage) }
-    private var rowsOnPage: Int { max(0, min(Self.perPage, store.items.count - page * Self.perPage)) }
+    private var showsPinned: Bool { !store.pinned.isEmpty }
+    private var desiredSize: NSSize {
+        NSSize(width: mainW + (showsPinned ? pinnedW : 0),
+               height: headerH + rowH * CGFloat(Self.perPage) + footerH)
+    }
+
+    private func items(_ c: Column) -> [ClipItem] { c == .history ? store.items : store.pinned }
+    private func pageCount(_ c: Column) -> Int { max(1, (items(c).count + Self.perPage - 1) / Self.perPage) }
+    private func rowsOnPage(_ c: Column) -> Int {
+        max(0, min(Self.perPage, items(c).count - page[c]! * Self.perPage))
+    }
+    private func x(_ c: Column) -> CGFloat { c == .history ? 0 : mainW }
+    private func width(_ c: Column) -> CGFloat { c == .history ? mainW : pinnedW }
 
     func reset() {
-        page = 0
-        selected = 0
+        focus = .history
+        page = [.history: 0, .pinned: 0]
+        selected = [.history: 0, .pinned: 0]
+        setFrameSize(desiredSize)
         needsDisplay = true
+    }
+
+    /// Called after the pinned list changed: keeps selections valid and resizes if the column toggled.
+    private func pinnedChanged() {
+        for c in [Column.history, .pinned] { clamp(c) }
+        if !showsPinned { focus = .history }
+        if frame.size != desiredSize {
+            setFrameSize(desiredSize)
+            onResize?()
+        }
+        needsDisplay = true
+    }
+
+    private func clamp(_ c: Column) {
+        page[c] = min(page[c]!, pageCount(c) - 1)
+        selected[c] = max(0, min(selected[c]!, rowsOnPage(c) - 1))
     }
 
     // MARK: Drawing
@@ -99,44 +143,20 @@ final class PickerView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.white.setFill()
         bounds.fill()
-        NSColor.black.setFill()
 
-        // Header
-        draw("clipboard", font: boldFont, color: .black,
-             in: NSRect(x: pad, y: 0, width: 200, height: headerH))
-        let count = store.items.count
-        let right = count == 0 ? "" : "\(page + 1)/\(pageCount)"
-        drawRight(right, font: font, in: NSRect(x: pad, y: 0, width: width - pad * 2, height: headerH))
-        hairline(y: headerH)
-
-        // Rows
-        if count == 0 {
-            draw("nothing copied yet", font: font, color: .black,
-                 in: NSRect(x: pad, y: headerH + rowH, width: width - pad * 2, height: rowH))
-        } else {
-            for row in 0..<rowsOnPage {
-                let item = store.items[page * Self.perPage + row]
-                let y = headerH + CGFloat(row) * rowH
-                let rect = NSRect(x: 0, y: y, width: width, height: rowH)
-                let isSel = row == selected
-                if isSel {
-                    NSColor.black.setFill()
-                    rect.insetBy(dx: 1, dy: 0).fill()
-                }
-                let color: NSColor = isSel ? .white : .black
-                draw("\(row + 1)", font: boldFont, color: color,
-                     in: NSRect(x: pad, y: y, width: 20, height: rowH))
-                draw(Self.preview(item.text), font: font, color: color,
-                     in: NSRect(x: pad + 24, y: y, width: width - pad * 2 - 24, height: rowH))
-            }
+        drawColumn(.history, title: "clipboard", empty: "nothing copied yet")
+        if showsPinned {
+            drawColumn(.pinned, title: "pinned", empty: "")
+            NSColor.black.setFill()
+            NSRect(x: mainW, y: 0, width: 1, height: bounds.height - footerH).fill()
         }
 
         // Footer
         let fy = bounds.height - footerH
         hairline(y: fy)
-        draw("↑↓ move   ←→ page   1–9 / ⏎ paste   del remove   esc close",
+        draw("↑↓ move   ←→ page   ⇧←→ column   1–9/⏎ paste   p pin   del remove   esc close",
              font: smallFont, color: .black,
-             in: NSRect(x: pad, y: fy, width: width - pad * 2, height: footerH))
+             in: NSRect(x: pad, y: fy, width: mainW - pad * 2, height: footerH))
 
         // Outer border
         NSColor.black.setStroke()
@@ -145,9 +165,49 @@ final class PickerView: NSView {
         border.stroke()
     }
 
+    private func drawColumn(_ c: Column, title: String, empty: String) {
+        let x0 = x(c), w = width(c)
+        let list = items(c)
+        let focused = c == focus
+
+        draw(title, font: focused ? boldFont : font, color: .black,
+             in: NSRect(x: x0 + pad, y: 0, width: 200, height: headerH))
+        let right = list.isEmpty ? "" : "\(page[c]! + 1)/\(pageCount(c))"
+        drawRight(right, font: font, in: NSRect(x: x0 + pad, y: 0, width: w - pad * 2, height: headerH))
+        NSColor.black.setFill()
+        NSRect(x: x0, y: headerH, width: w, height: 1).fill()
+
+        if list.isEmpty {
+            draw(empty, font: font, color: .black,
+                 in: NSRect(x: x0 + pad, y: headerH + rowH, width: w - pad * 2, height: rowH))
+            return
+        }
+        for row in 0..<rowsOnPage(c) {
+            let item = list[page[c]! * Self.perPage + row]
+            let y = headerH + CGFloat(row) * rowH
+            let rect = NSRect(x: x0, y: y, width: w, height: rowH).insetBy(dx: 1, dy: 0)
+            let isSel = row == selected[c]
+            // Focused column: filled selection. Other column: outlined, so you can see where you'll return.
+            if isSel && focused {
+                NSColor.black.setFill()
+                rect.fill()
+            } else if isSel {
+                NSColor.black.setStroke()
+                let path = NSBezierPath(rect: rect.insetBy(dx: 1.5, dy: 1.5))
+                path.lineWidth = 1
+                path.stroke()
+            }
+            let color: NSColor = isSel && focused ? .white : .black
+            draw("\(row + 1)", font: boldFont, color: color,
+                 in: NSRect(x: x0 + pad, y: y, width: 20, height: rowH))
+            draw(Self.preview(item.text), font: font, color: color,
+                 in: NSRect(x: x0 + pad + 24, y: y, width: w - pad * 2 - 24, height: rowH))
+        }
+    }
+
     private func hairline(y: CGFloat) {
         NSColor.black.setFill()
-        NSRect(x: 0, y: y, width: width, height: 1).fill()
+        NSRect(x: 0, y: y, width: bounds.width, height: 1).fill()
     }
 
     private func draw(_ s: String, font: NSFont, color: NSColor, in rect: NSRect) {
@@ -178,14 +238,17 @@ final class PickerView: NSView {
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 53: onClose?()                                  // esc
-        case 36, 76: pick(row: selected)                     // return, enter
+        case 36, 76: pick(row: selected[focus]!)             // return, enter
         case 125: move(1)                                    // ↓
         case 126: move(-1)                                   // ↑
-        case 124: turnPage(1)                                // →
-        case 123: turnPage(-1)                               // ←
+        case 124, 123:                                       // → ←
+            let delta = event.keyCode == 124 ? 1 : -1
+            if event.modifierFlags.contains(.shift) { switchColumn(delta) } else { turnPage(delta) }
         case 51, 117: deleteSelected()                       // ⌫, ⌦
         default:
-            if let c = event.charactersIgnoringModifiers?.first, let n = c.wholeNumberValue, (1...9).contains(n) {
+            if event.charactersIgnoringModifiers?.lowercased() == "p" {
+                togglePin()
+            } else if let c = event.charactersIgnoringModifiers?.first, let n = c.wholeNumberValue, (1...9).contains(n) {
                 pick(row: n - 1)
             } else {
                 super.keyDown(with: event)
@@ -194,51 +257,77 @@ final class PickerView: NSView {
     }
 
     private func move(_ delta: Int) {
-        let count = store.items.count
+        let count = items(focus).count
         guard count > 0 else { return }
-        var global = page * Self.perPage + selected + delta
+        var global = page[focus]! * Self.perPage + selected[focus]! + delta
         global = (global + count) % count // wrap around
-        page = global / Self.perPage
-        selected = global % Self.perPage
+        page[focus] = global / Self.perPage
+        selected[focus] = global % Self.perPage
         needsDisplay = true
     }
 
-    private func turnPage(_ delta: Int) {
-        guard store.items.count > 0 else { return }
-        page = (page + delta + pageCount) % pageCount
-        selected = min(selected, rowsOnPage - 1)
+    /// ⇧→ focuses the pinned column, ⇧← the history.
+    private func switchColumn(_ delta: Int) {
+        let target: Column = delta > 0 ? .pinned : .history
+        guard target != focus, target == .history || showsPinned else { return }
+        focus = target
         needsDisplay = true
     }
+
+    /// ←/→ turn pages and stop at the first/last page (holding the key won't wrap around).
+    @discardableResult
+    private func turnPage(_ delta: Int) -> Bool {
+        let target = page[focus]! + delta
+        guard target >= 0, target < pageCount(focus) else { return false }
+        page[focus] = target
+        clamp(focus)
+        needsDisplay = true
+        return true
+    }
+
+    private var selectedIndex: Int { page[focus]! * Self.perPage + selected[focus]! }
 
     private func pick(row: Int) {
-        let index = page * Self.perPage + row
-        guard row < rowsOnPage, store.items.indices.contains(index) else { return }
-        onPick?(store.items[index])
+        let index = page[focus]! * Self.perPage + row
+        guard row < rowsOnPage(focus), items(focus).indices.contains(index) else { return }
+        onPick?(items(focus)[index])
     }
 
     private func deleteSelected() {
-        guard rowsOnPage > 0 else { return }
-        store.remove(at: page * Self.perPage + selected)
-        if rowsOnPage == 0 && page > 0 { page -= 1 }
-        selected = max(0, min(selected, rowsOnPage - 1))
+        guard focus == .history else { NSSound.beep(); return } // pinned items are protected
+        guard rowsOnPage(.history) > 0 else { return }
+        store.remove(at: selectedIndex)
+        clamp(.history)
         needsDisplay = true
     }
 
-    private func row(at point: NSPoint) -> Int? {
+    private func togglePin() {
+        guard rowsOnPage(focus) > 0 else { return }
+        if focus == .history { store.pin(at: selectedIndex) } else { store.unpin(at: selectedIndex) }
+        pinnedChanged()
+    }
+
+    private func hit(_ point: NSPoint) -> (Column, Int)? {
         let p = convert(point, from: nil)
+        let c: Column = p.x < mainW ? .history : .pinned
+        if c == .pinned && !showsPinned { return nil }
         let r = Int((p.y - headerH) / rowH)
-        return p.y >= headerH && r >= 0 && r < rowsOnPage ? r : nil
+        return p.y >= headerH && r >= 0 && r < rowsOnPage(c) ? (c, r) : nil
     }
 
     override func mouseMoved(with event: NSEvent) {
-        if let r = row(at: event.locationInWindow), r != selected {
-            selected = r
+        if let (c, r) = hit(event.locationInWindow), c != focus || r != selected[c] {
+            focus = c
+            selected[c] = r
             needsDisplay = true
         }
     }
 
     override func mouseDown(with event: NSEvent) {
-        if let r = row(at: event.locationInWindow) { pick(row: r) }
+        if let (c, r) = hit(event.locationInWindow) {
+            focus = c
+            pick(row: r)
+        }
     }
 
     private var scrollAccum: CGFloat = 0
