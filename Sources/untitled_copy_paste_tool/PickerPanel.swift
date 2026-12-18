@@ -67,13 +67,15 @@ final class PickerView: NSView {
     private var focus: Column = .history
     private var page: [Column: Int] = [.history: 0, .pinned: 0]
     private var selected: [Column: Int] = [.history: 0, .pinned: 0]
+    /// Set by the first ⇧⌫; a second ⇧⌫ clears that column, any other key cancels.
+    private var pendingClear: Column?
 
     private let mainW: CGFloat = 560
     /// Pinned column ≈ main / golden ratio: clearly secondary, still wide enough to read.
     private let pinnedW: CGFloat = 346
     private let headerH: CGFloat = 30
     private let rowH: CGFloat = 26
-    private let footerH: CGFloat = 26
+    private let footerH: CGFloat = 40
     private let pad: CGFloat = 12
 
     private let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
@@ -115,6 +117,7 @@ final class PickerView: NSView {
     private func width(_ c: Column) -> CGFloat { c == .history ? mainW : pinnedW }
 
     func reset() {
+        pendingClear = nil
         focus = .history
         page = [.history: 0, .pinned: 0]
         selected = [.history: 0, .pinned: 0]
@@ -154,9 +157,16 @@ final class PickerView: NSView {
         // Footer
         let fy = bounds.height - footerH
         hairline(y: fy)
-        draw("↑↓ move   ←→ page   ⇧←→ column   1–9/⏎ paste   p pin   del remove   esc close",
+        let lineH = (footerH - 4) / 2
+        draw("↑↓ move   ←→ page   ⇧←→ column   1–9 / ⏎ paste   esc close",
              font: smallFont, color: .black,
-             in: NSRect(x: pad, y: fy, width: mainW - pad * 2, height: footerH))
+             in: NSRect(x: pad, y: fy + 2, width: mainW - pad * 2, height: lineH))
+        let line2 = pendingClear.map {
+            "⇧del again to clear all \($0 == .history ? "history" : "pinned items") · any other key cancels"
+        } ?? "⇧↑↓ / ⇧1–9 reorder   p pin/unpin   del remove   ⇧del clear column"
+        draw(line2, font: pendingClear == nil ? smallFont : NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold),
+             color: .black,
+             in: NSRect(x: pad, y: fy + 2 + lineH, width: mainW - pad * 2, height: lineH))
 
         // Outer border
         NSColor.black.setStroke()
@@ -235,16 +245,29 @@ final class PickerView: NSView {
 
     // MARK: Input
 
+    /// Number-row key codes for 1–9 (by position, so ⇧+digit works on any keyboard layout).
+    private static let digitKeyCodes: [UInt16: Int] = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9]
+
     override func keyDown(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        let isClear = shift && (event.keyCode == 51 || event.keyCode == 117)
+        if !isClear && pendingClear != nil {
+            pendingClear = nil // any other key cancels the pending clear
+            needsDisplay = true
+        }
         switch event.keyCode {
         case 53: onClose?()                                  // esc
         case 36, 76: pick(row: selected[focus]!)             // return, enter
-        case 125: move(1)                                    // ↓
-        case 126: move(-1)                                   // ↑
+        case 125, 126:                                       // ↓ ↑
+            let delta = event.keyCode == 125 ? 1 : -1
+            if shift { reorder(by: delta) } else { move(delta) }
         case 124, 123:                                       // → ←
             let delta = event.keyCode == 124 ? 1 : -1
-            if event.modifierFlags.contains(.shift) { switchColumn(delta) } else { turnPage(delta) }
-        case 51, 117: deleteSelected()                       // ⌫, ⌦
+            if shift { switchColumn(delta) } else { turnPage(delta) }
+        case 51, 117:                                        // ⌫, ⌦
+            if shift { clearFocused(isRepeat: event.isARepeat) } else { deleteSelected() }
+        case let code where shift && Self.digitKeyCodes[code] != nil:
+            reorder(toRow: Self.digitKeyCodes[code]! - 1)    // ⇧1–9
         default:
             if event.charactersIgnoringModifiers?.lowercased() == "p" {
                 togglePin()
@@ -294,10 +317,54 @@ final class PickerView: NSView {
     }
 
     private func deleteSelected() {
-        guard focus == .history else { NSSound.beep(); return } // pinned items are protected
-        guard rowsOnPage(.history) > 0 else { return }
-        store.remove(at: selectedIndex)
-        clamp(.history)
+        guard rowsOnPage(focus) > 0 else { return }
+        if focus == .history {
+            store.remove(at: selectedIndex)
+            clamp(.history)
+            needsDisplay = true
+        } else {
+            store.removePinned(at: selectedIndex)
+            pinnedChanged() // last one gone → column closes
+        }
+    }
+
+    /// ⇧⌫ asks for confirmation; a second ⇧⌫ empties the focused column.
+    private func clearFocused(isRepeat: Bool) {
+        guard !items(focus).isEmpty, !isRepeat else { return } // holding ⇧⌫ doesn't confirm
+        guard pendingClear == focus else {
+            pendingClear = focus
+            needsDisplay = true
+            return
+        }
+        pendingClear = nil
+        if focus == .history {
+            store.clear()
+            page[.history] = 0
+            clamp(.history)
+            needsDisplay = true
+        } else {
+            store.clearPinned()
+            pinnedChanged()
+        }
+    }
+
+    /// ⇧↑/⇧↓ moves the selected item one place up/down (across pages, stopping at the ends).
+    private func reorder(by delta: Int) {
+        reorder(toGlobal: selectedIndex + delta)
+    }
+
+    /// ⇧1–9 moves the selected item to that row of the current page.
+    private func reorder(toRow row: Int) {
+        guard row < rowsOnPage(focus) else { return }
+        reorder(toGlobal: page[focus]! * Self.perPage + row)
+    }
+
+    private func reorder(toGlobal target: Int) {
+        let from = selectedIndex
+        guard items(focus).indices.contains(from), items(focus).indices.contains(target), target != from else { return }
+        store.move(from: from, to: target, inPinned: focus == .pinned)
+        page[focus] = target / Self.perPage   // selection follows the item
+        selected[focus] = target % Self.perPage
         needsDisplay = true
     }
 

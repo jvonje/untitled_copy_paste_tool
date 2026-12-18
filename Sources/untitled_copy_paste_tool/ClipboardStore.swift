@@ -125,6 +125,30 @@ final class ClipboardStore: NSObject {
         scheduleSave()
     }
 
+    func removePinned(at index: Int) {
+        guard pinned.indices.contains(index) else { return }
+        pinned.remove(at: index)
+        savePinned()
+    }
+
+    func clearPinned() {
+        pinned.removeAll()
+        savePinned()
+    }
+
+    /// Reorders an item within the history (`inPinned == false`) or the pinned list.
+    func move(from: Int, to: Int, inPinned: Bool) {
+        if inPinned {
+            guard pinned.indices.contains(from), pinned.indices.contains(to), from != to else { return }
+            pinned.insert(pinned.remove(at: from), at: to)
+            savePinned()
+        } else {
+            guard items.indices.contains(from), items.indices.contains(to), from != to else { return }
+            items.insert(items.remove(at: from), at: to)
+            scheduleSave()
+        }
+    }
+
     private func trim() {
         if items.count > maxItems { items.removeLast(items.count - maxItems) }
     }
